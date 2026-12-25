@@ -1,0 +1,11 @@
+node_modules/
+.pio/
+.vscode/
+*.log
+.DS_Store
+.env*
+firmware/include/local_config.h
+firmware/dist/
+*.pem
+*.sqlite*
+/local/
