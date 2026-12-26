@@ -1,5 +1,5 @@
 import { listSessions, query, type Options } from "@anthropic-ai/claude-agent-sdk";
-import { classifyClaudeTool, describeTool } from "./policy.ts";
+import { classifyClaudeTool, describeTool, needsPerson } from "./policy.ts";
 import { childEnv, exec } from "./proc.ts";
 import { CancelledError, VOICE_INSTRUCTIONS, type AgentAdapter, type Availability, type NativeSession, type RunHost, type RunRequest, type RunResult } from "./types.ts";
 
@@ -47,7 +47,8 @@ export class ClaudeAdapter implements AgentAdapter {
       // No settings files: a repository or user allowlist must not be able to pre-approve a voice-triggered action.
       settingSources: [],
       strictMcpConfig: true,
-      permissionMode: "default",
+      // "auto" is Claude Code's own safety classifier. What it does not settle still reaches canUseTool.
+      permissionMode: req.auto ? "auto" : "default",
       tools: TOOLS,
       includePartialMessages: true,
       systemPrompt: { type: "preset", preset: "claude_code", append: VOICE_INSTRUCTIONS },
@@ -58,7 +59,9 @@ export class ClaudeAdapter implements AgentAdapter {
         PreToolUse: [{
           hooks: [async (input) => {
             if (input.hook_event_name !== "PreToolUse") return {};
-            const verdict = classifyClaudeTool(input.tool_name, (input.tool_input ?? {}) as Record<string, unknown>, req.cwd);
+            const toolInput = (input.tool_input ?? {}) as Record<string, unknown>;
+            if (req.auto && !needsPerson(input.tool_name, toolInput, req.cwd)) return {};
+            const verdict = classifyClaudeTool(input.tool_name, toolInput, req.cwd);
             return verdict === "allow" ? {} : { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: verdict } };
           }],
         }],

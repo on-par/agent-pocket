@@ -155,8 +155,10 @@ export class CodexAdapter implements AgentAdapter {
   async run(req: RunRequest, host: RunHost): Promise<RunResult> {
     await this.#start();
     const settings: Json = {
-      cwd: req.cwd, approvalPolicy: "untrusted", approvalsReviewer: "user", sandbox: "workspace-write",
+      cwd: req.cwd, sandbox: "workspace-write",
       developerInstructions: VOICE_INSTRUCTIONS,
+      // auto_review is Codex's own reviewer. The sandbox stays the same either way.
+      ...(req.auto ? { approvalPolicy: "on-request", approvalsReviewer: "auto_review" } : { approvalPolicy: "untrusted", approvalsReviewer: "user" }),
       ...(this.#model ? { model: this.#model } : {}),
     };
     const opened = req.nativeSessionId

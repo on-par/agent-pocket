@@ -9,6 +9,7 @@
   text <words>                                  submit a typed request
   talk <seconds>                                record as if the talk button were held
   tap <x> <y>                                   touch the screen (ignored while an approval is shown)
+  swipe <left|right|up|down>                    swipe on the robot
   shot <file.png>                               save the screen
   watch <seconds>                               print device logs
 """
@@ -80,6 +81,9 @@ def main():
     elif cmd == "text": send(s, {"cmd": "text", "text": " ".join(args)}); wait = 1
     elif cmd == "talk": send(s, {"cmd": "talk", "ms": int(float(args[0]) * 1000)}); wait = 1
     elif cmd == "tap": send(s, {"cmd": "tap", "x": int(args[0]), "y": int(args[1])}); wait = 1
+    elif cmd == "swipe":
+        dx, dy = {"left": (-90, 0), "right": (90, 0), "up": (0, -90), "down": (0, 90)}[args[0]]
+        send(s, {"cmd": "swipe", "dx": dx, "dy": dy}); wait = 1
     elif cmd == "shot": shot(s, args[0]); return
     elif cmd == "watch": wait = float(args[0])
     else: sys.exit(__doc__)

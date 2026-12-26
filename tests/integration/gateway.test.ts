@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import { createSign, generateKeyPairSync, type KeyObject } from "node:crypto";
-import { mkdtempSync, realpathSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
-import { CancelledError, type AgentAdapter } from "@agentpocket/agent-adapters";
+import { CancelledError, HermesAdapter, UnsupportedAdapter, type AgentAdapter } from "@agentpocket/agent-adapters";
 import { FrameKind, decodeFrame, encodeFrame, signing } from "@agentpocket/protocol";
 import { WebSocket } from "ws";
-import { loadTls } from "../../apps/gateway/src/config.ts";
+import { addRepositories, loadTls } from "../../apps/gateway/src/config.ts";
 import { Gateway } from "../../apps/gateway/src/gateway.ts";
 import { route } from "../../apps/gateway/src/router.ts";
 import { cleanTranscript, spoken } from "../../apps/gateway/src/speech.ts";
@@ -30,15 +30,18 @@ const fake = (id: string, name: string): AgentAdapter => ({
       if (req.signal.aborted) throw new CancelledError();
       return { text: `approved=${ok}` };
     }
+    if (req.prompt === "fail") throw new Error("It broke. Stack: a, b, c");
     if (req.prompt === "wait") await new Promise<void>((ok, no) => { release = ok; req.signal.addEventListener("abort", () => no(new CancelledError())); });
     return { text: `${id} heard ${req.prompt} resumed=${req.nativeSessionId !== null}` };
   },
 });
 
+const said: string[] = [];
 const gateway = new Gateway({
-  config: { listen: "127.0.0.1", port: 0, host: "localhost", model: "", projects: [{ id: "one", name: "One", path: home }, { id: "two", name: "Two", path: home }] },
+  config: { listen: "127.0.0.1", port: 0, host: "localhost", model: "", projects: [{ id: "one", name: "One", path: home }, { id: "two", name: "Two", path: home }], roots: [], auto: false },
   store, tls, agents: [fake("claude", "Claude"), fake("codex", "Codex")],
-  speech: { transcribe: async (pcm) => `audio ${pcm.length}`, synthesize: async () => Buffer.alloc(10_000, 1) },
+  missing: [{ agent: new UnsupportedAdapter("grok", "Grok Bot", ["grok bot"], ""), reason: "No way in" }],
+  speech: { transcribe: async (pcm) => `audio ${pcm.length}`, synthesize: async (text) => { said.push(text); return Buffer.alloc(3200, 1); } },
 });
 let port = 0;
 before(async () => { port = await gateway.listen(); });
@@ -111,8 +114,11 @@ test("speech becomes a task, resumes its session, and is spoken", async () => {
   d.send({ type: "audio.end", stream: 5 });
   assert.equal((await d.next("transcript")).text, "audio 20480");
   assert.equal((await d.next("reply")).text, "claude heard audio 20480 resumed=false");
+  // The acknowledgement, then the result.
   await d.next("tts.end");
-  assert.equal(d.frames.reduce((n, f) => n + decodeFrame(f)!.payload.length, 0), 10_000);
+  await d.next("tts.end");
+  assert.equal(d.frames.reduce((n, f) => n + decodeFrame(f)!.payload.length, 0), 6400);
+  assert.equal(said.at(-1), "claude heard audio 20480 resumed=false");
   d.send({ type: "text", text: "again" });
   assert.match((await d.next("reply")).text, /resumed=true/);
 });
@@ -162,6 +168,84 @@ test("work finishes while the device is away and is reported until acknowledged"
   assert.equal((await back.next("counts")).counts.unread, 0);
 });
 
+test("nothing is spoken while the person is talking, and nothing is lost", async () => {
+  const { d } = await paired();
+  d.send({ type: "text", text: "wait" });
+  await d.next("tts.start");
+  await d.next("tts.end");
+  d.send({ type: "audio.start", stream: 9 });
+  await d.next("state", (m) => m.state === "listening");
+  release();
+  await d.next("reply");
+  await new Promise((r) => setTimeout(r, 100));
+  assert.ok(!d.inbox.some((m) => m.type === "tts.start"));
+  d.send({ type: "audio.cancel", stream: 9 });
+  await d.next("tts.start");
+  assert.equal(said.at(-1), "claude heard wait resumed=false");
+});
+
+test("work continues in one project while another is in front, and its result names the project", async () => {
+  const { d } = await paired();
+  d.send({ type: "text", text: "wait" });
+  await d.next("state", (m) => m.state === "processing");
+  d.send({ type: "select", step: 1 });
+  assert.equal((await d.next("selection", (m) => m.selection.projectId === "two")).selection.projectName, "Two");
+  d.send({ type: "text", text: "cancel" });
+  await d.next("state", (m) => m.detail?.startsWith("Nothing is running in Two."));
+  release();
+  await d.next("reply");
+  for (let i = 0; i < 300 && !said.includes("From One: claude heard wait resumed=false"); i++) await new Promise((r) => setTimeout(r, 10));
+  assert.ok(said.includes("From One: claude heard wait resumed=false"));
+  // Going back continues the session that was left.
+  d.send({ type: "text", text: "Switch to One and say more" });
+  assert.equal((await d.next("reply")).text, "claude heard say more resumed=true");
+});
+
+test("text appears only when asked for", async () => {
+  const { d } = await paired();
+  d.send({ type: "text", text: "hello" });
+  await d.next("reply");
+  assert.ok(!d.inbox.some((m) => m.type === "show"));
+  d.send({ type: "text", text: "Show me that." });
+  assert.equal((await d.next("show")).text, "claude heard hello resumed=false");
+  d.send({ type: "text", text: "Ask Grok Bot to say hi" });
+  await d.next("state", (m) => m.detail === "I can't reach Grok Bot. No way in.");
+});
+
+test("a failure is spoken briefly", async () => {
+  const { d } = await paired();
+  d.send({ type: "text", text: "fail" });
+  assert.match((await d.next("reply")).text, /Stack/);
+  for (let i = 0; i < 200 && !said.includes("Something went wrong. It broke."); i++) await new Promise((r) => setTimeout(r, 10));
+  assert.ok(said.includes("Something went wrong. It broke."));
+});
+
+test("Hermes output becomes a result, and a failed run an error", async () => {
+  const bin = join(home, "hermes");
+  writeFileSync(bin, `#!/bin/sh
+cat > "${home}/hermes-input"
+echo "$@" > "${home}/hermes-args"
+echo '{"type":"tool_use","name":"terminal"}'
+echo '{"type":"result","session_id":"s1","exit_code":'$(grep -c fail "${home}/hermes-input")',"text":"All good."}'
+`);
+  chmodSync(bin, 0o755);
+  const seen: string[] = [];
+  const host = { onSession: (s: string) => { seen.push(s); }, onText: () => {}, onProgress: (p: string) => { seen.push(p); }, requestApproval: async () => false };
+  const run = (prompt: string) => new HermesAdapter({ bin }).run({ taskId: "t", prompt, cwd: home, nativeSessionId: "s0", history: [], signal: new AbortController().signal, auto: true }, host);
+  assert.equal((await run("hi")).text, "All good.");
+  assert.deepEqual(seen, ["Using terminal", "s1"]);
+  await assert.rejects(run("fail"), /Hermes could not finish/);
+});
+
+test("repositories in a root become projects; worktrees and plain folders do not", () => {
+  const root = join(home, "code");
+  for (const p of ["app/.git", "plain", "tree", "one/.git"]) mkdirSync(join(root, p), { recursive: true });
+  writeFileSync(join(root, "tree/.git"), "gitdir: elsewhere");
+  const config = { projects: [{ id: "one", name: "One", path: home }], roots: [root, join(home, "gone")] };
+  addRepositories(config);
+  assert.deepEqual(config.projects.map((p) => p.id).sort(), ["app", "one", "one-2"]);
+});
+
 test("a revoked device is cut off", async () => {
   const { d, deviceId } = await paired();
   store.removeDevice(deviceId);
@@ -177,6 +261,22 @@ test("routing leaves ordinary requests alone", () => {
   assert.deepEqual(route("Hey, tell Claude Code, run the tests", a, p), { kind: "prompt", agentId: "claude", text: "run the tests" });
   assert.deepEqual(route("Switch to Agent Pocket.", a, p), { kind: "prompt", projectId: "ap", text: "" });
   assert.deepEqual(route("New session.", a, p), { kind: "new" });
+  assert.deepEqual(route("Show the user a warning", a, p), { kind: "prompt", text: "Show the user a warning" });
+});
+
+test("projects are found the way people say them", () => {
+  const a = [{ id: "codex", names: ["codex"] }];
+  const p = ["paint-box", "paint-box-releases", "moonbeam", "garden-planner"].map((id) => ({ id, names: [id] }));
+  const to = (projectId: string, text = "") => ({ kind: "prompt", projectId, text });
+  assert.deepEqual(route("Switch to paint box releases.", a, p), to("paint-box-releases"));
+  assert.deepEqual(route("Go to the Paint Box project and run the tests.", a, p), to("paint-box", "run the tests."));
+  assert.deepEqual(route("In Garden Planner, ask Codex to fix the login", a, p), { ...to("garden-planner", "fix the login"), agentId: "codex" });
+  assert.deepEqual(route("Switch to Moon Beams", a, p), to("moonbeam"));
+  assert.deepEqual(route("Switch to garden planners", a, p), to("garden-planner"));
+  assert.deepEqual(route("Switch to the banana project", a, p), { kind: "unknown-project", name: "banana" });
+  assert.deepEqual(route("Switch to strict mode", a, p), { kind: "prompt", text: "Switch to strict mode" });
+  assert.deepEqual(route("What are you working on?", a, p), { kind: "status" });
+  assert.deepEqual(route("Stop everything.", a, p), { kind: "cancel", all: true });
 });
 
 test("only the plain opening of a reply is spoken", () => {

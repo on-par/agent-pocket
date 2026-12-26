@@ -70,6 +70,11 @@ export function classifyClaudeTool(tool: string, input: Record<string, unknown>,
   }
 }
 
+/** Files a person decides about even in auto mode: secrets, project controls, and anything outside the project. */
+export function needsPerson(tool: string, input: Record<string, unknown>, root: string): boolean {
+  return ["Read", "Glob", "Grep", "Edit", "Write", "NotebookEdit"].includes(tool) && classifyClaudeTool(tool, input, root) !== "allow";
+}
+
 export function describeTool(tool: string, input: Record<string, unknown>): { title: string; detail: string } {
   if (tool === "Bash") return { title: "Run a command", detail: String(input["command"] ?? "") };
   if (tool === "Edit" || tool === "Write" || tool === "NotebookEdit") {

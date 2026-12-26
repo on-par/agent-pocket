@@ -2,7 +2,11 @@
 
 Talk to your coding agents from an M5Stack Core2. The device records and plays audio; a gateway on your Mac does speech, routing, and agent sessions, reached through a Cloudflare Tunnel.
 
-**Status: works on a home network.** Push to talk, spoken replies, sessions, and on-device approvals work with Claude Code and Codex. The dashboard and access from outside the network do not exist yet. [docs/PROGRESS.md](docs/PROGRESS.md) lists what was tested.
+![The robot listening, speaking, and working at its desk](docs/robot.png)
+
+The screen is a robot, not a page of text. It listens, moves its mouth with the words, and sits down at a desk while agents work. Its colour is the project you are in.
+
+**Status: works on a home network.** Push to talk, spoken replies, sessions, and on-device approvals work with Claude Code and Codex, and work can be handed to T3 Code. The dashboard and access from outside the network do not exist yet. [docs/PROGRESS.md](docs/PROGRESS.md) lists what was tested.
 
 ## Set up
 
@@ -18,7 +22,19 @@ uv tool install platformio
 uv run firmware/scripts/device.py provision # asks for a 2.4 GHz Wi-Fi network and pairs over USB
 ```
 
-Hold the blue button and speak. "Ask Codex to..." switches agent, "switch to my-app" switches project, "new session" starts over, and "cancel" stops the work. Agents may read and edit files in the project without asking; other commands wait for your tap.
+Hold a finger on the robot and speak. Swipe left or right to change project, up to read the last reply, down for the menu. Tap to interrupt it.
+
+| Say | What happens |
+| --- | --- |
+| "Switch to my app", "In my app, fix the login" | Changes project, and can start work there. Work elsewhere continues, and its result names the project |
+| "Ask Codex to...", "Ask T3 to..." | Hands the work to that agent |
+| "What are you working on?", "List my projects" | Answers aloud |
+| "Show me that", "Say that again" | Opens the text of the last reply, or repeats it |
+| "New session", "Cancel", "Stop everything" | Starts over, or stops work here or everywhere |
+
+`npm run pocket -- add-root ~/code` makes every Git repository in a folder a project.
+
+Agents may read and edit files in the project without asking; other commands wait for your tap. `npm run pocket -- auto on` lets the agent's own reviewer decide those instead: Claude Code's auto mode, or Codex's auto review. T3 Code and Hermes then start without asking and follow their own rules. In Claude Code, secrets, project controls, and files outside the project still ask. Restart the gateway after changing either setting.
 
 `npm run pocket` lists the owner commands, including `revoke` for a lost device. `npm run verify` runs the checks, `npm run smoke` and `node tests/live/voice.ts` use real agents and your subscriptions.
 

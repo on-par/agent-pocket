@@ -15,15 +15,18 @@ export class LocalSpeech implements Speech {
   readonly #model: string;
   readonly #voice: string | undefined;
   readonly #whisper: string;
-  constructor(opts: { model: string; voice?: string | undefined; whisper?: string }) {
+  readonly #hint: string;
+  constructor(opts: { model: string; voice?: string | undefined; whisper?: string; names?: string[] }) {
     this.#model = opts.model; this.#voice = opts.voice; this.#whisper = opts.whisper ?? "/opt/homebrew/bin/whisper-cli";
+    // Names whisper should expect. It keeps only a short prompt.
+    this.#hint = `AgentPocket. Claude Code, Codex, T3 Code, Hermes, git, TypeScript, pull request. ${(opts.names ?? []).slice(0, 24).join(", ")}`.slice(0, 600);
   }
 
   async transcribe(pcm: Buffer): Promise<string> {
     return inTemp(async (dir) => {
       const file = join(dir, "in.wav");
       await writeFile(file, wav(pcm));
-      const r = await exec(this.#whisper, ["-m", this.#model, "-f", file, "-np", "-nt", "--prompt", "AgentPocket. Claude Code, Codex, git, TypeScript, pull request."], { timeoutMs: 60_000 });
+      const r = await exec(this.#whisper, ["-m", this.#model, "-f", file, "-np", "-nt", "--prompt", this.#hint], { timeoutMs: 60_000 });
       if (r.code !== 0) throw new Error("Speech recognition failed");
       return cleanTranscript(r.stdout);
     });
