@@ -1,7 +1,6 @@
 /**
  * AgentPocket device protocol, version 1. Shared by the gateway and the simulated device.
- * The firmware mirrors this file by hand in firmware/src/protocol.h; tests/fixtures hold
- * vectors that both sides check. See docs/protocol.md.
+ * The firmware mirrors this file by hand in firmware/src/main.cpp.
  */
 import { z } from "zod";
 
