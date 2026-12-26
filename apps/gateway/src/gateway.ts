@@ -1,7 +1,7 @@
 import { createPublicKey, randomBytes, randomUUID, verify } from "node:crypto";
 import { createServer, type Server } from "node:https";
 import type { AddressInfo } from "node:net";
-import { CancelledError, type AgentAdapter, type ApprovalRequest } from "@agentpocket/agent-adapters";
+import { CancelledError, type AgentAdapter, type ApprovalRequest, type RunHost } from "@agentpocket/agent-adapters";
 import {
   AUDIO_RATE, DeviceMessage, FrameKind, MAX_AUDIO_BYTES, MAX_FRAME_BYTES, MAX_JSON_BYTES, PROTOCOL_VERSION, decodeFrame, encodeFrame, signing,
   type ApprovalView, type DeviceState, type GatewayMessage, type ListItem, type Selection, type TaskView,
@@ -47,11 +47,19 @@ export class Gateway {
   /** Turns in one session run in order. */
   readonly #queues = new Map<string, Promise<void>>();
   #stream = 1;
+  #closing = false;
 
   constructor(opts: { config: Config; store: Store; speech: Speech; agents: AgentAdapter[]; missing?: { agent: AgentAdapter; reason: string }[]; tls: { key: string; cert: string } }) {
     if (opts.agents.length === 0) throw new Error("No agent is available. Sign in to `claude` or `codex` first.");
     this.#config = opts.config; this.#store = opts.store; this.#speech = opts.speech; this.#agents = opts.agents; this.#missing = opts.missing ?? [];
-    this.#store.interruptTasks();
+    // Work that lives outside this process is followed again; the rest ended with it.
+    const alive = this.#store.sentTasks().flatMap((task) => {
+      const agent = this.#agents.find((a) => a.id === task.agent_id && a.capabilities.reattach && a.reattach);
+      const project = this.#config.projects.find((p) => p.id === task.project_id);
+      return agent && project && this.#store.device(task.device_id) && this.#store.session(task.session_id, task.device_id)?.native_id ? [{ task, agent, project }] : [];
+    });
+    this.#store.interruptTasks(alive.map((a) => a.task.id));
+    for (const { task, agent, project } of alive) this.#start(task, agent, project, task.title, true);
     this.#server = createServer({ ...opts.tls, minVersion: "TLSv1.2" }, (_req, res) => { res.writeHead(404).end(); });
     this.#wss = new WebSocketServer({ server: this.#server, path: "/device", maxPayload: MAX_FRAME_BYTES, perMessageDeflate: false });
     this.#wss.on("connection", (ws) => this.#accept(ws));
@@ -65,6 +73,7 @@ export class Gateway {
   }
 
   async close(): Promise<void> {
+    this.#closing = true;
     for (const r of this.#running.values()) r.abort.abort();
     for (const p of [...this.#approvals.values()]) p.settle(false, "expired");
     await Promise.allSettled(this.#queues.values());
@@ -321,35 +330,43 @@ export class Gateway {
       this.#select(deviceId, { sessionId: session.id });
     }
     const task = this.#store.addTask(session, r.text.slice(0, 80));
-    const abort = new AbortController();
-    this.#running.set(task.id, { deviceId, abort, agent, project, title: r.text });
+    this.#start(task, agent, project, r.text);
     this.#state(deviceId, "processing", `${agent.name} is working`, task.id);
     this.#tell(deviceId, { type: "counts", counts: this.#counts(deviceId) });
     const moved = project.id !== was.projectId ? ` in ${aloud(project.name)}` : "";
     this.#say(deviceId, agent.id !== was.agentId ? `Handing that to ${agent.name}${moved}.` : moved ? `On it${moved}.` : ACKS[this.#stream % ACKS.length]!, "ack");
-    const sessionId = session.id;
-    const turn = (this.#queues.get(sessionId) ?? Promise.resolve()).then(() => this.#run(task, agent, project, r.text, abort.signal));
+  }
+
+  /** Queues a turn behind the others of its session. With `follow` it is already under way elsewhere. */
+  #start(task: Task, agent: AgentAdapter, project: { id: string; name: string; path: string }, prompt: string, follow = false): void {
+    const abort = new AbortController(), sessionId = task.session_id;
+    this.#running.set(task.id, { deviceId: task.device_id, abort, agent, project, title: prompt });
+    const turn = (this.#queues.get(sessionId) ?? Promise.resolve()).then(() => this.#run(task, agent, project, prompt, abort.signal, follow));
     this.#queues.set(sessionId, turn);
     void turn.finally(() => { if (this.#queues.get(sessionId) === turn) this.#queues.delete(sessionId); });
   }
 
-  async #run(task: Task, agent: AgentAdapter, project: { name: string; path: string }, prompt: string, signal: AbortSignal): Promise<void> {
+  async #run(task: Task, agent: AgentAdapter, project: { name: string; path: string }, prompt: string, signal: AbortSignal, follow: boolean): Promise<void> {
     const deviceId = task.device_id;
     let status = "completed", text = "";
     try {
       if (signal.aborted) throw new CancelledError();
       this.#store.startTask(task.id);
       const ask = (q: ApprovalRequest) => this.#ask(task, agent.name, project.name, q, signal);
-      if (agent.capabilities.approvals === "none" && !this.#config.auto && !(await ask({ title: `Start ${agent.name}`, detail: `${agent.name} will use its own permission rules and will not ask again.\n\n${prompt}` }))) throw new CancelledError("Not approved");
+      if (!follow && agent.capabilities.approvals === "none" && !this.#config.auto && !(await ask({ title: `Start ${agent.name}`, detail: `${agent.name} will use its own permission rules and will not ask again.\n\n${prompt}` }))) throw new CancelledError("Not approved");
       const native = this.#store.session(task.session_id, deviceId)?.native_id ?? null;
-      const result = await agent.run({ taskId: task.id, prompt, cwd: project.path, nativeSessionId: native, history: [], signal, auto: this.#config.auto }, {
-        onSession: (n) => this.#store.setNative(task.session_id, n),
+      const host: RunHost = {
+        onSession: (n) => { this.#store.setNative(task.session_id, n); this.#store.sentTask(task.id); },
         onText: () => {},
         onProgress: (label) => this.#tell(deviceId, { type: "progress", taskId: task.id, text: ascii(label).slice(0, 80) }),
         requestApproval: ask,
-      });
+      };
+      const base = { taskId: task.id, cwd: project.path, signal, auto: this.#config.auto };
+      const result = follow ? await agent.reattach!(native!, base, host) : await agent.run({ ...base, prompt, nativeSessionId: native, history: [] }, host);
       text = result.text.trim() || "Done.";
     } catch (e) {
+      // Left as running, to be followed after the restart.
+      if (this.#closing && agent.capabilities.reattach && this.#store.task(task.id, deviceId)?.sent) { this.#running.delete(task.id); return; }
       status = e instanceof CancelledError || signal.aborted ? "cancelled" : "failed";
       text = status === "cancelled" ? (agent.capabilities.cancel || !this.#store.session(task.session_id, deviceId)?.native_id ? "Cancelled." : `Stopped following. ${agent.name} may still be working on it.`) : (e as Error).message;
     }

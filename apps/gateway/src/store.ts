@@ -3,7 +3,7 @@ import { DatabaseSync } from "node:sqlite";
 
 export interface Device { id: string; name: string; public_key: string; agent_id: string | null; project_id: string | null; session_id: string | null; announce: number; speak: number }
 export interface Session { id: string; device_id: string; agent_id: string; project_id: string; native_id: string | null; title: string; updated_at: number }
-export interface Task { id: string; device_id: string; session_id: string; agent_id: string; project_id: string; title: string; status: string; text: string; started_at: number; ended_at: number | null; delivered: number }
+export interface Task { id: string; device_id: string; session_id: string; agent_id: string; project_id: string; title: string; status: string; text: string; started_at: number; ended_at: number | null; delivered: number; sent: number }
 
 const PAIR_TTL = 5 * 60_000;
 const MAX_FAILURES = 5;
@@ -22,6 +22,8 @@ export class Store {
       CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY, device_id TEXT, session_id TEXT, agent_id TEXT, project_id TEXT, title TEXT, status TEXT, text TEXT DEFAULT '', started_at INTEGER, ended_at INTEGER, delivered INTEGER DEFAULT 0);
       CREATE TABLE IF NOT EXISTS decisions(id TEXT, task_id TEXT, title TEXT, detail TEXT, result TEXT, at INTEGER);
     `);
+    // Added after the first release.
+    if (!this.#all<{ name: string }>("PRAGMA table_info(tasks)").some((c) => c.name === "sent")) this.#db.exec("ALTER TABLE tasks ADD COLUMN sent INTEGER DEFAULT 0");
   }
 
   close(): void { this.#db.close(); }
@@ -82,8 +84,11 @@ export class Store {
   lastFinished(device: string): Task | undefined { return this.#get("SELECT * FROM tasks WHERE device_id=? AND ended_at IS NOT NULL ORDER BY ended_at DESC LIMIT 1", device); }
   startTask(id: string): void { this.#run("UPDATE tasks SET status='running' WHERE id=?", id); }
   endTask(id: string, status: string, text: string): void { this.#run("UPDATE tasks SET status=?, text=?, ended_at=? WHERE id=?", status, text, Date.now(), id); }
+  /** The agent has the request, so its answer can be fetched after a restart without sending it again. */
+  sentTask(id: string): void { this.#run("UPDATE tasks SET sent=1 WHERE id=?", id); }
+  sentTasks(): Task[] { return this.#all("SELECT * FROM tasks WHERE status='running' AND sent=1 ORDER BY started_at"); }
   /** Turns that were running when the gateway stopped. They are never run again automatically. */
-  interruptTasks(): void { this.#run("UPDATE tasks SET status='interrupted', text='The gateway restarted before this finished.', ended_at=? WHERE status IN ('queued','running')", Date.now()); }
+  interruptTasks(except: string[] = []): void { this.#run("UPDATE tasks SET status='interrupted', text='The gateway restarted before this finished.', ended_at=? WHERE status IN ('queued','running') AND id NOT IN (SELECT value FROM json_each(?))", Date.now(), JSON.stringify(except)); }
   undelivered(device: string): Task[] { return this.#all("SELECT * FROM tasks WHERE device_id=? AND delivered=0 AND ended_at IS NOT NULL ORDER BY ended_at DESC LIMIT 12", device); }
   delivered(id: string, device: string): void { this.#run("UPDATE tasks SET delivered=1 WHERE id=? AND device_id=?", id, device); }
 

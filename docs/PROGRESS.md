@@ -10,7 +10,7 @@ Last updated 2026-12-26.
 | 2. Gateway and protocol | Working: TLS WebSocket, pairing, signed reconnect, tasks, approvals |
 | 3. Speech | Working: whisper.cpp `small.en-q5_1` in, macOS `say` out |
 | 4. Agent adapters | Claude Code, Codex, T3 Code, and Hermes are used by the gateway; the others are written but not connected to it |
-| 5. Sessions and background tasks | Working for Claude Code and Codex. Following T3 threads after a restart is not built |
+| 5. Sessions and background tasks | Working for Claude Code and Codex. T3 threads are followed again after a gateway restart, tested with a stand-in for `t3` |
 | 6. Firmware | Working on the Core2: an animated robot as the home screen, hold to talk, spoken replies with lip movement, menu, approvals, USB setup. OTA is not built |
 | 7. Dashboard | Not started; `npm run pocket` covers setup and revoking |
 | 8. Cloudflare | Not started; the pocket works only on the gateway's own network |
@@ -31,7 +31,7 @@ Not tested: a real finger on the screen (hold to talk, swipes, scrolling, Approv
 | --- | --- |
 | Claude Code (Agent SDK) | Passed: turn, resume, and a denied command |
 | Codex (`codex app-server`) | Passed: the same three checks |
-| T3 Code (`t3 thread`) | Passed: starting a thread and following it to its answer. Continuing a thread is untested. It cannot be stopped from here |
+| T3 Code (`t3 thread`) | Passed: starting a thread and following it to its answer. Tested only with a stand-in: continuing a thread, speaking its question, answering it by voice, and following it after a restart. It cannot be stopped from here |
 | OpenClaw | Untested: its gateway is not configured on the test machine |
 | Ollama, OpenAI API | Untested: no server or key present. The OpenAI adapter is off by default because it bills per use |
 | Grok Bot | No adapter. No official messaging API was found; a community CLI reuses the app's saved session, which this project will not do |
@@ -44,7 +44,8 @@ Approving an action, cancelling a turn, and listing earlier sessions are impleme
 - Claude Code runs with `settingSources: []`. Otherwise an allowlist or hook in a repository or in user settings could approve a voice-triggered action.
 - Codex loads plugins and MCP servers, including computer use, that act outside its sandbox. The adapter turns them off. Plugin features must be disabled first: setting `mcp_servers.<plugin server>.enabled` alone makes Codex reject its config.
 - User-level Codex rules in `~/.codex/rules` still apply and can approve matching commands.
-- The T3 CLI cannot answer approval prompts, stop a run, or set the runtime mode. The gateway asks once before each T3 turn, unless auto mode is on.
+- The T3 CLI cannot answer approval prompts, stop a run, or set the runtime mode. The gateway asks once before each T3 turn, unless auto mode is on. A message sent to a thread with an open question is its answer, so the gateway ends its own turn when T3 asks and sends the person's next words. The CLI does not say whether a thread waits for an answer or a permission.
+- Stopping a T3 run needs something other than the CLI. T3 also has an MCP server for outside agents (`t3 mcp url`), but its sign-in and what it allows have not been checked.
 - The Claude login may exist only as an environment variable set by the shell profile. The launchd job has to start the gateway through `zsh`, or Claude Code will be signed out.
 - The macOS firewall approves each `node` binary separately. With one it does not know, connections open but never answer, and the device waits up to two minutes in the TLS handshake. Test with the binary the service uses.
 - The T3 CLI cannot list projects, so the gateway finds repositories in folders instead. A T3 project without a default model gets the model of its latest thread.
@@ -58,7 +59,7 @@ Approving an action, cancelling a turn, and listing earlier sessions are impleme
 
 ## Design
 
-Dashboard, tunnel, OTA, T3 following, model routing, and workspaces below are decisions, not finished code.
+Dashboard, tunnel, OTA, model routing, and workspaces below are decisions, not finished code.
 
 - **Gateway:** one Node process with `node:sqlite` and two listeners. The device port is on loopback unless `init --lan` opens it to the local network, always with TLS and a paired key. The tunnel will reach only the device port. The dashboard port needs an admin token and checks the Host header.
 - **Pairing:** the device makes a P-256 key pair and sends its public key with an 8-digit, single-use code that expires in 5 minutes. Afterwards it signs a fresh nonce on each connection. The gateway stores only public keys, so each device can be revoked alone.
