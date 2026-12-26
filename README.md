@@ -30,6 +30,7 @@ Hold a finger on the robot and speak. Swipe left or right to change project, up 
 | "Ask Codex to...", "Ask T3 to..." | Hands the work to that agent |
 | "What are you working on?", "List my projects" | Answers aloud |
 | "Show me that", "Say that again" | Opens the text of the last reply, or repeats it |
+| The answer, after T3 Code asks a question | Goes back to the same T3 thread, which carries on |
 | "New session", "Cancel", "Stop everything" | Starts over, or stops work here or everywhere |
 
 `npm run pocket -- add-root ~/code` makes every Git repository in a folder a project.

@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { createSign, generateKeyPairSync, type KeyObject } from "node:crypto";
-import { chmodSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
-import { CancelledError, HermesAdapter, UnsupportedAdapter, type AgentAdapter } from "@agentpocket/agent-adapters";
+import { CancelledError, HermesAdapter, T3Adapter, UnsupportedAdapter, type AgentAdapter } from "@agentpocket/agent-adapters";
 import { FrameKind, decodeFrame, encodeFrame, signing } from "@agentpocket/protocol";
 import { WebSocket } from "ws";
 import { addRepositories, loadTls } from "../../apps/gateway/src/config.ts";
@@ -55,11 +55,12 @@ const keys = () => {
 const sign = (key: KeyObject, text: string) => createSign("sha256").update(text).sign(key, "base64");
 
 class Device {
-  readonly ws = new WebSocket(`wss://localhost:${port}/device`, { ca: tls.cert });
+  readonly ws: WebSocket;
   readonly inbox: any[] = [];
   readonly frames: Buffer[] = [];
   closed = false;
-  constructor() {
+  constructor(at = port) {
+    this.ws = new WebSocket(`wss://localhost:${at}/device`, { ca: tls.cert });
     this.ws.on("message", (d, bin) => { if (bin) this.frames.push(d as Buffer); else this.inbox.push(JSON.parse(String(d))); });
     this.ws.on("close", () => { this.closed = true; });
   }
@@ -235,6 +236,64 @@ echo '{"type":"result","session_id":"s1","exit_code":'$(grep -c fail "${home}/he
   assert.equal((await run("hi")).text, "All good.");
   assert.deepEqual(seen, ["Using terminal", "s1"]);
   await assert.rejects(run("fail"), /Hermes could not finish/);
+});
+
+/** A stand-in for the t3 command: `state` is what `thread show` reports, and every call is logged. */
+function fakeT3(name: string) {
+  const bin = join(home, name), state = join(home, `${name}.json`), log = join(home, `${name}.log`);
+  writeFileSync(bin, `#!/bin/sh\necho "$2" >> "${log}"\ncase "$2" in show) cat "${state}";; send) cat >> "${log}"; echo >> "${log}"; echo '{}';; start) cat > /dev/null; echo '{"threadId":"th"}';; esac\n`);
+  chmodSync(bin, 0o755); writeFileSync(log, "");
+  const set = (status: string, runCount: number, pendingRequestCount: number, text: string) => {
+    writeFileSync(`${state}.new`, JSON.stringify({ thread: { threadId: "th", status, runCount, pendingRequestCount, activeRunId: status === "running" ? "r" : null }, messages: [{ role: "assistant", text }], error: null }));
+    renameSync(`${state}.new`, state);
+  };
+  return { adapter: () => new T3Adapter({ bin, pollMs: 10 }), set, log: () => readFileSync(log, "utf8") };
+}
+
+test("a question from T3 Code comes to the person, and their next words answer it", async () => {
+  const t3 = fakeT3("t3-ask"), a = t3.adapter();
+  const host = { onSession: () => {}, onText: () => {}, onProgress: () => {}, requestApproval: async () => false };
+  const run = (prompt: string, nativeSessionId: string | null) => a.run({ taskId: "t", prompt, cwd: home, nativeSessionId, history: [], signal: AbortSignal.timeout(5000), auto: true }, host);
+  t3.set("running", 1, 1, "Red or blue?");
+  assert.match((await run("paint it", null)).text, /^T3 Code asks: Red or blue\?$/);
+  const answered = run("blue", "th");
+  while (!t3.log().includes("blue")) await new Promise((r) => setTimeout(r, 5));
+  // The same run continues: its count does not change.
+  t3.set("completed", 1, 0, "Painted it blue.");
+  assert.equal((await answered).text, "Painted it blue.");
+  // A permission is not settled by a message, and is never reported as if it were.
+  t3.set("running", 2, 1, "");
+  assert.match((await run("yes", "th")).text, /still waiting.*permission/);
+});
+
+test("work in T3 Code is followed after a gateway restart and never sent twice", async () => {
+  const t3 = fakeT3("t3-restart"), file = join(home, "restart.sqlite");
+  const open = () => {
+    const db = new Store(file);
+    return { db, gw: new Gateway({ config: { listen: "127.0.0.1", port: 0, host: "localhost", model: "", projects: [{ id: "one", name: "One", path: home }], roots: [], auto: true }, store: db, tls, agents: [t3.adapter(), fake("claude", "Claude")], speech: { transcribe: async () => "", synthesize: async () => Buffer.alloc(320) } }) };
+  };
+  t3.set("running", 1, 0, "");
+  const first = open(), k = keys(), code = first.db.createCode();
+  const d = new Device(await first.gw.listen());
+  const { nonce } = await d.next("challenge");
+  d.send({ type: "pair", v: 1, code, publicKey: k.publicKey, sig: sign(k.privateKey, signing.pair(code, nonce, k.publicKey)), name: "Test", hw: "sim" });
+  const { deviceId } = await d.next("paired");
+  d.send({ type: "text", text: "build it" });
+  while (!t3.log().includes("show")) await new Promise((r) => setTimeout(r, 5));
+  d.send({ type: "text", text: "Ask Claude to wait" });
+  await d.next("selection", (m) => m.selection.agentId === "claude" && m.selection.sessionId);
+  await first.gw.close(); first.db.close();
+
+  const second = open();
+  try {
+    assert.deepEqual(second.db.tasks(deviceId).map((t) => [t.agent_id, t.status]).filter(([a]) => a === "t3"), [["t3", "running"]]);
+    assert.ok(second.db.tasks(deviceId).filter((t) => t.agent_id === "claude").every((t) => t.status !== "running"));
+    t3.set("completed", 1, 0, "Built it.");
+    const task = () => second.db.tasks(deviceId).find((t) => t.agent_id === "t3")!;
+    for (let i = 0; i < 300 && task().status === "running"; i++) await new Promise((r) => setTimeout(r, 10));
+    assert.deepEqual([task().status, task().text], ["completed", "Built it."]);
+    assert.equal(t3.log().split("\n").filter((l) => l === "start" || l === "send").length, 1);
+  } finally { await second.gw.close(); second.db.close(); }
 });
 
 test("repositories in a root become projects; worktrees and plain folders do not", () => {

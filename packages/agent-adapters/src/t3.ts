@@ -5,7 +5,7 @@ interface Shown { thread: { threadId: string; status: string; runCount: number; 
 
 /**
  * T3 Code through its `t3 thread` commands. T3 applies the runtime mode set for the project, and the
- * CLI can neither answer its approval prompts nor stop a run, so those capabilities are declared absent.
+ * CLI can neither answer its approval prompts (only its questions) nor stop a run, so those capabilities are declared absent.
  */
 export class T3Adapter implements AgentAdapter {
   readonly id = "t3";
@@ -41,9 +41,12 @@ export class T3Adapter implements AgentAdapter {
 
   async run(req: RunRequest, host: RunHost): Promise<RunResult> {
     let threadId = req.nativeSessionId;
-    let before = 0;
+    let before = 0, answering = false;
     if (threadId) {
-      before = (await this.#show(threadId)).thread.runCount;
+      const { runCount, pendingRequestCount } = (await this.#show(threadId)).thread;
+      // T3 takes a message to a thread with an open question as the answer, which continues the same run.
+      answering = pendingRequestCount > 0;
+      before = answering ? runCount - 1 : runCount;
       await this.#json(["thread", "send", threadId, "-"], req.prompt);
     } else {
       const start = (model: string[]) => this.#json(["thread", "start", req.cwd, "-", "--title", req.prompt.slice(0, 60), ...model], `${req.prompt}\n\n(${VOICE_INSTRUCTIONS})`);
@@ -58,7 +61,7 @@ export class T3Adapter implements AgentAdapter {
       if (!threadId) throw new Error("T3 Code did not return a thread id");
     }
     host.onSession(threadId);
-    return this.#follow(threadId, before, req.signal, host);
+    return this.#follow(threadId, before, req.signal, host, answering);
   }
 
   reattach(nativeSessionId: string, req: { signal: AbortSignal }, host: RunHost): Promise<RunResult> {
@@ -67,7 +70,9 @@ export class T3Adapter implements AgentAdapter {
 
   #show(threadId: string): Promise<Shown> { return this.#json(["thread", "show", threadId, "--messages", "4"]); }
 
-  async #follow(threadId: string, runsBefore: number, signal: AbortSignal, host: RunHost): Promise<RunResult> {
+  async #follow(threadId: string, runsBefore: number, signal: AbortSignal, host: RunHost, answering = false): Promise<RunResult> {
+    // An answer takes a moment to register. If it never does, the thread wants something else, such as a permission.
+    let grace = answering ? 5 : 0;
     for (let failures = 0; ;) {
       await new Promise((r) => setTimeout(r, this.#pollMs));
       if (signal.aborted) throw new CancelledError("Stopped following; the thread is still in T3 Code");
@@ -78,7 +83,16 @@ export class T3Adapter implements AgentAdapter {
       }
       const { status, runCount, pendingRequestCount, activeRunId } = shown.thread;
       if (runCount <= runsBefore) continue;
-      if (pendingRequestCount > 0) { host.onProgress("Waiting for an answer in T3 Code"); continue; }
+      if (pendingRequestCount > 0) {
+        host.onProgress("T3 Code needs an answer");
+        if (grace-- > 0) continue;
+        // Ends the turn here so that the person's next words can reach the thread.
+        if (answering) return { text: "T3 Code is still waiting. It may need a permission, which can only be given in T3 Code. What you said may be used as its next request." };
+        const last = shown.messages.at(-1);
+        // One paragraph, because only the first is read aloud.
+        return { text: last?.role === "assistant" && last.text.trim() ? `T3 Code asks: ${last.text.trim()}` : "T3 Code needs an answer. The question is in T3 Code; you can say the answer here." };
+      }
+      grace = 0; answering = false;
       if (activeRunId) { host.onProgress(`T3 Code: ${status}`); continue; }
       if (status === "completed") return { text: shown.messages.filter((m) => m.role === "assistant").at(-1)?.text ?? "" };
       if (["failed", "cancelled", "interrupted"].includes(status)) throw new Error(`The T3 Code thread ${status}`);
