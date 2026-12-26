@@ -66,6 +66,10 @@ export class Store {
   sessions(device: string, agent: string, project: string): Session[] {
     return this.#all("SELECT * FROM sessions WHERE device_id=? AND agent_id=? AND project_id=? ORDER BY updated_at DESC LIMIT 12", device, agent, project);
   }
+  /** Projects this device has worked in, latest first. */
+  recentProjects(device: string): string[] {
+    return this.#all<{ project_id: string }>("SELECT project_id FROM sessions WHERE device_id=? GROUP BY project_id ORDER BY MAX(updated_at) DESC", device).map((r) => r.project_id);
+  }
   setNative(id: string, native: string): void { this.#run("UPDATE sessions SET native_id=?, updated_at=? WHERE id=?", native, Date.now(), id); }
 
   addTask(session: Session, title: string): Task {
@@ -75,6 +79,7 @@ export class Store {
   }
   task(id: string, device: string): Task | undefined { return this.#get("SELECT * FROM tasks WHERE id=? AND device_id=?", id, device); }
   tasks(device: string): Task[] { return this.#all("SELECT * FROM tasks WHERE device_id=? ORDER BY started_at DESC LIMIT 12", device); }
+  lastFinished(device: string): Task | undefined { return this.#get("SELECT * FROM tasks WHERE device_id=? AND ended_at IS NOT NULL ORDER BY ended_at DESC LIMIT 1", device); }
   startTask(id: string): void { this.#run("UPDATE tasks SET status='running' WHERE id=?", id); }
   endTask(id: string, status: string, text: string): void { this.#run("UPDATE tasks SET status=?, text=?, ended_at=? WHERE id=?", status, text, Date.now(), id); }
   /** Turns that were running when the gateway stopped. They are never run again automatically. */

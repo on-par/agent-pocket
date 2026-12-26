@@ -4,13 +4,12 @@ import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSyn
 import { homedir, networkInterfaces } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { HOME, loadConfig, loadTls, saveConfig } from "../apps/gateway/src/config.ts";
+import { HOME, loadConfig, loadTls, saveConfig, slug } from "../apps/gateway/src/config.ts";
 import { Store } from "../apps/gateway/src/store.ts";
 
 const [command, ...args] = process.argv.slice(2);
 mkdirSync(HOME, { recursive: true, mode: 0o700 });
 const store = () => new Store(join(HOME, "gateway.sqlite"));
-const slug = (s: string) => s.replace(/[^A-Za-z0-9_.-]+/g, "-");
 const project = (folder: string) => { const path = realpathSync(folder); return { id: slug(basename(path)), name: basename(path), path }; };
 
 const LABEL = "com.agentpocket.gateway", DOMAIN = `gui/${process.getuid!()}`;
@@ -38,6 +37,19 @@ switch (command) {
     config.projects = [...config.projects.filter((p: { id: string }) => !added.some((a) => a.id === p.id)), ...added];
     saveConfig(config);
     console.log("Saved. Restart the gateway to apply it.");
+    break;
+  }
+  case "add-root": {
+    const config = JSON.parse(readFileSync(join(HOME, "config.json"), "utf8"));
+    config.roots = [...new Set([...(config.roots ?? []), ...args.map((a) => realpathSync(a))])];
+    saveConfig(config);
+    console.log(`Saved. After a restart the pocket can work in: ${loadConfig().projects.map((p) => p.name).join(", ")}`);
+    break;
+  }
+  case "auto": {
+    if (args[0] !== "on" && args[0] !== "off") throw new Error("Use: auto on | auto off");
+    saveConfig({ ...JSON.parse(readFileSync(join(HOME, "config.json"), "utf8")), auto: args[0] === "on" });
+    console.log(`Auto mode ${args[0]}. Restart the gateway to apply it.`);
     break;
   }
   case "bundle": {
@@ -76,5 +88,5 @@ switch (command) {
     console.log("Stopped and removed");
     break;
   default:
-    console.log("npm run pocket -- init [--lan] <project folder>...\n                  add-project <folder>...\n                  devices\n                  revoke <device id>\n                  install-service | restart | uninstall-service");
+    console.log("npm run pocket -- init [--lan] <project folder>...\n                  add-project <folder>...\n                  add-root <folder of repositories>...\n                  auto on | off\n                  devices\n                  revoke <device id>\n                  install-service | restart | uninstall-service");
 }

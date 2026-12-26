@@ -29,6 +29,8 @@ export interface RunRequest {
   /** Earlier turns, for agents that keep no history of their own. */
   history: { role: "user" | "assistant"; text: string }[];
   signal: AbortSignal;
+  /** The owner turned on auto mode: the harness's own reviewer decides routine actions instead of the person. */
+  auto: boolean;
 }
 
 export interface RunHost {

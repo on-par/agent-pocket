@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { classifyClaudeTool, isReadOnlyCommand, unwrapShell } from "@agentpocket/agent-adapters";
+import { classifyClaudeTool, needsPerson, isReadOnlyCommand, unwrapShell } from "@agentpocket/agent-adapters";
 import { DeviceMessage, FrameKind, decodeFrame, encodeFrame } from "@agentpocket/protocol";
 
 const root = mkdtempSync(join(tmpdir(), "agentpocket-"));
@@ -38,6 +38,10 @@ test("file tools ask outside the project and for secret or control files", () =>
   for (const p of ["/etc/hosts", join(root, "../x"), join(root, "escape/hosts"), join(root, ".env"), join(root, "deploy.pem")]) assert.equal(verdict("Read", p), "ask", p);
   for (const p of [join(root, ".git/config"), join(root, ".github/workflows/ci.yml"), join(root, "wrangler.toml")]) assert.equal(verdict("Write", p), "ask", p);
   assert.equal(classifyClaudeTool("SomethingNew", {}, root), "ask");
+  // Auto mode leaves commands to the harness's reviewer, but never these.
+  assert.ok(needsPerson("Read", { file_path: join(root, ".env") }, root));
+  assert.ok(needsPerson("Write", { file_path: join(root, ".git/config") }, root));
+  assert.ok(!needsPerson("Bash", { command: "npm test" }, root));
 });
 
 test("only trivially quoted shell wrappers are unwrapped", () => {

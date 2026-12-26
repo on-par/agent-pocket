@@ -11,11 +11,12 @@
 #include <mbedtls/entropy.h>
 #include <mbedtls/sha256.h>
 #include <vector>
+#include "avatar.h"
 
 SET_LOOP_TASK_STACK_SIZE(20 * 1024);  // TLS handshakes and ECDSA run on the loop task.
 
 #ifndef FW_VERSION
-#define FW_VERSION "0.1.0"
+#define FW_VERSION "0.2.0"
 #endif
 
 constexpr int RATE = 16000, MIC_SAMPLES = 1024, MIC_BUFFERS = 4, HEADER = 12;
@@ -27,34 +28,42 @@ constexpr int BAR_H = 26, FOOT_Y = 184, LINE_H = 20;
 
 struct Item { String id, title, subtitle; bool selected; };
 struct Approval { String id, agent, project, title, detail, nonce; bool truncated; };
-enum class Screen { Home, List };
+// Home is the robot. Text opens only when asked for.
+enum class Screen { Home, List, Text };
 
 Preferences nvs;
 WebSocketsClient ws;
 M5Canvas canvas(&M5.Display);
+Avatar avatar;
 
 String ssid, wifiPass, host, caCert, pairCode, deviceId, privHex, pubHex;
 uint16_t port = 0;
 bool wsStarted = false, online = false;
 
 Screen screen = Screen::Home;
-String agentName = "Agent", projectName, sessionTitle, state = "ready", statusDetail, body, listWhat, banner;
+String agentName = "Agent", projectName, projectId, sessionTitle, state = "ready", statusDetail, body, listWhat, banner;
 std::vector<Item> items;
 std::vector<Approval> approvals;
 std::vector<String> bodyLines;
 int running = 0, scrollPx = 0, dragFrom = 0;
 bool dirty = true, speakReplies = true;
+unsigned frameMs = 0, frameWorst = 0;
 uint32_t shownAt = 0, lastTouch = 0;
 bool approvalRead = false;
+uint32_t stateAt = 0, tagUntil = 0;  // When the state last changed; how long the project's name stays up.
+Activity activity = Activity::Thinking;
 
 int16_t* mic[MIC_BUFFERS];
 bool recording = false;
+float micLevel = 0;
 uint32_t recStream = 0, recCount = 0, recStarted = 0, talkUntil = 0;
 
 uint8_t* tts = nullptr;
 size_t ttsLen = 0, ttsPos = 0;
 uint32_t ttsStream = 0;
 bool ttsActive = false, ttsEnded = false;
+uint32_t playedAt = 0;  // When the byte at playedFrom reached the speaker.
+size_t playedFrom = 0;
 
 // ---- Keys ----
 
@@ -163,6 +172,8 @@ String fit(const String& text, int width) {
 }
 
 void setBody(const String& text) { body = text; bodyLines = wrap(text, 300); scrollPx = 0; dirty = true; }
+void setState(const String& s) { state = s; stateAt = millis(); }
+void go(Screen to) { screen = to; scrollPx = 0; dirty = true; }
 
 void showNextApproval() {
   scrollPx = 0;
@@ -189,25 +200,80 @@ void button(int x, int y, int w, int h, uint32_t fill, const char* text, uint32_
   canvas.fillRoundRect(x, y, w, h, 9, rgb(fill));
   label(text, x + w / 2, y + h / 2, ink);
 }
-int viewTop() { return approvals.empty() ? BAR_H + 26 : BAR_H + 4; }
+int viewTop() { return BAR_H + 4; }
 int contentHeight() { return screen == Screen::List && approvals.empty() ? (int)items.size() * 44 : (int)bodyLines.size() * LINE_H; }
-int viewHeight() { return screen == Screen::List && approvals.empty() ? 240 - BAR_H : FOOT_Y - 4 - viewTop(); }
+int viewHeight() { return screen == Screen::List && approvals.empty() ? 240 - BAR_H : (approvals.empty() ? 236 : FOOT_Y - 4) - viewTop(); }
 int maxScroll() { return max(0, contentHeight() - viewHeight()); }
 
 bool provisioned() { return ssid.length() && host.length() && (deviceId.length() || pairCode.length()); }
 
-String statusText() {
-  if (!provisioned()) return "Connect to the Mac by USB to set up";
-  if (WiFi.status() != WL_CONNECTED) return "Joining Wi-Fi";
-  if (!online) return banner.length() ? banner : String("Connecting to the gateway");
-  if (recording) return "Listening";
-  if (ttsActive) return "Speaking";
-  if (statusDetail.length()) return statusDetail;
-  if (state == "transcribing") return "Transcribing";
-  if (state == "processing") return "Working";
-  if (state == "completed") return "Finished";
-  if (state == "error") return "Something went wrong";
-  return "Ready";
+// ---- The robot ----
+
+Mood mood() {
+  const uint32_t since = millis() - stateAt;
+  if (!online) return Mood::Asleep;
+  if (recording) return Mood::Listening;
+  if (ttsActive && ttsPos) return Mood::Speaking;
+  if (state == "transcribing") return Mood::Thinking;
+  if (state == "error" && since < 6000) return Mood::Sad;
+  if (state == "completed" && since < 3000) return Mood::Happy;
+  if (running || state == "processing") return Mood::Working;
+  return millis() - lastTouch < 60000 || since < 60000 ? Mood::Idle : Mood::Asleep;
+}
+
+// Progress arrives as a short phrase, such as "Editing main.cpp".
+Activity activityOf(const String& p) {
+  if (p.startsWith("Running")) return Activity::Running;
+  if (p.startsWith("Editing")) return Activity::Writing;
+  if (p.startsWith("Reading") || p.startsWith("Gl") || p.startsWith("Gr")) return Activity::Reading;
+  if (p.startsWith("Web")) return Activity::Web;
+  return Activity::Thinking;
+}
+
+int projectHue() {
+  uint32_t h = 2166136261u;
+  for (char c : projectId) h = (h ^ (uint8_t)c) * 16777619u;
+  return (h ^ h >> 15) % 24 * 15;
+}
+
+MouthShape currentMouth() {
+  if (!ttsActive || !playedAt) return {Mouth::Closed, 0};
+  // The driver holds about 60 ms of sound that has not been heard yet.
+  const int32_t ms = (int32_t)(millis() - playedAt) - 60;
+  if (ms < 0) return {Mouth::Closed, 0};
+  const size_t at = playedFrom + (size_t)ms * (RATE / 1000) * 2;
+  if (at + MOUTH_WINDOW * 2 > ttsPos) return {Mouth::Closed, 0};
+  return mouthShape((const int16_t*)(tts + at), MOUTH_WINDOW);
+}
+
+// True when only the area x, y, w, h changed.
+bool drawHome(int& x, int& y, int& w, int& h) {
+  AvatarInput in;
+  in.mood = mood();
+  in.activity = activity;
+  in.mouth = currentMouth();
+  in.mic = recording ? micLevel : 0;
+  in.running = running;
+  in.hue = projectHue();
+  static uint32_t checked = 0;
+  static bool low = false;
+  if (!checked || millis() - checked > 20000) { checked = millis(); low = M5.Power.getBatteryLevel() < 15 && !M5.Power.isCharging(); }
+  in.lowBattery = low;
+  if (dirty) avatar.redraw();  // Something else may have been on the screen.
+  if (avatar.draw(canvas, in, x, y, w, h)) return true;
+  useBodyFont();
+  // Words appear in two cases: the device cannot work yet, or the project just changed.
+  String note;
+  if (!provisioned()) note = "Connect to the Mac by USB to set up";
+  else if (!online && banner.length()) note = banner;
+  else if (millis() < tagUntil) note = projectName;
+  if (note.length()) {
+    note = fit(note, 280);
+    int wide = canvas.textWidth(note) + 32;
+    canvas.fillSmoothRoundRect(160 - wide / 2, 204, wide, 30, 15, rgb(C_PANEL));
+    label(note, 160, 219, C_INK);
+  }
+  return false;
 }
 
 void drawText(int top, int height) {
@@ -226,8 +292,10 @@ void drawText(int top, int height) {
   }
 }
 
+unsigned drawMs = 0;
 void draw() {
-  canvas.fillScreen(rgb(C_BG));
+  const uint32_t began = millis();
+  if (screen != Screen::Home || !approvals.empty()) canvas.fillScreen(rgb(C_BG));
   useBodyFont();
   if (!approvals.empty()) {
     const Approval& a = approvals.front();
@@ -258,22 +326,18 @@ void draw() {
     canvas.fillRect(0, 0, 320, BAR_H, rgb(C_PANEL));
     label("< Back", 8, BAR_H / 2, C_INK, middle_left);
     label(listWhat, 312, BAR_H / 2, C_MUTED, middle_right);
-  } else {
+  } else if (screen == Screen::Text) {
     canvas.fillRect(0, 0, 320, BAR_H, rgb(C_PANEL));
-    int battery = M5.Power.getBatteryLevel();
-    String right = String(battery) + "%";
-    label(right, 312, BAR_H / 2, battery < 15 ? C_RED : C_MUTED, middle_right);
-    label(fit(agentName + (projectName.length() ? "  " + projectName : ""), 240), 22, BAR_H / 2, C_INK, middle_left);
-    canvas.fillCircle(11, BAR_H / 2, 4, rgb(online ? C_GREEN : C_AMBER));
-    uint32_t color = recording ? C_RED : state == "error" ? C_RED : running ? C_AMBER : C_MUTED;
-    label(fit(statusText(), 304), 8, BAR_H + 13, color, middle_left);
+    label("< Close", 8, BAR_H / 2, C_INK, middle_left);
+    label(fit(projectName, 200), 312, BAR_H / 2, C_MUTED, middle_right);
     drawText(viewTop(), viewHeight());
-    useBodyFont();
-    button(8, FOOT_Y, 70, 48, C_PANEL, "Menu");
-    button(86, FOOT_Y, 148, 48, recording ? C_RED : online ? C_BLUE : C_PANEL, recording ? "Release" : "Hold to talk", online ? C_INK : C_MUTED);
-    button(242, FOOT_Y, 70, 48, C_PANEL, "Stop", running || ttsActive ? C_INK : C_MUTED);
+  } else {
+    int x, y, w, h;
+    if (drawHome(x, y, w, h)) M5.Display.setClipRect(x, y, w, h);
   }
+  drawMs = millis() - began;
   canvas.pushSprite(0, 0);
+  M5.Display.clearClipRect();
   dirty = false;
 }
 
@@ -300,13 +364,15 @@ void sendMic(uint32_t n) {
 
 void startRecording() {
   if (recording || !online || !approvals.empty()) return;
-  stopSpeaking(true);
+  // audio.start also tells the gateway to stop this utterance; those still waiting are kept.
+  stopSpeaking(false);
   M5.Speaker.end();
   if (!M5.Mic.begin()) { statusDetail = "Microphone did not start"; dirty = true; return; }
   recStream = esp_random();
   recCount = 0;
   recStarted = millis();
   recording = true;
+  micLevel = 0;
   statusDetail = "";
   JsonDocument m; m["type"] = "audio.start"; m["stream"] = recStream;
   send(m);
@@ -330,7 +396,13 @@ void pumpMic() {
   if (!recording) return;
   if (!M5.Mic.record(mic[recCount % MIC_BUFFERS] + HEADER / 2, MIC_SAMPLES, RATE)) return;
   recCount++;
-  if (recCount > 2) sendMic(recCount - 3);
+  if (recCount > 2) {
+    sendMic(recCount - 3);
+    const int16_t* s = mic[(recCount - 3) % MIC_BUFFERS] + HEADER / 2;
+    float sum = 0;
+    for (int i = 0; i < MIC_SAMPLES; i += 4) sum += (float)s[i] * s[i];
+    micLevel = min(1.0f, sqrtf(sum / (MIC_SAMPLES / 4)) / 4000);
+  }
   if (millis() - recStarted > MAX_RECORD_MS || (talkUntil && millis() > talkUntil)) stopRecording();
 }
 
@@ -339,11 +411,12 @@ void pumpSpeaker() {
   size_t ready = ttsLen - ttsPos;
   if (ready && (ttsEnded || ready >= 8192) && M5.Speaker.isPlaying(0) < 2) {
     size_t n = min(ready, (size_t)8192) & ~1u;
+    if (!M5.Speaker.isPlaying(0)) { playedAt = millis(); playedFrom = ttsPos; }
     if (n) M5.Speaker.playRaw((const int16_t*)(tts + ttsPos), n / 2, RATE, false, 1, 0);
     ttsPos += n ? n : ready;
   } else if (!ready && ttsEnded && !M5.Speaker.isPlaying()) {
     stopSpeaking(false);
-    state = "ready";
+    setState("ready");
   }
 }
 
@@ -351,6 +424,8 @@ void pumpSpeaker() {
 
 void applySelection(JsonObjectConst s) {
   agentName = s["agentName"] | "Agent";
+  const String id = s["projectId"] | "";
+  if (id != projectId) { projectId = id; tagUntil = millis() + 3000; }
   projectName = s["projectName"] | "";
   sessionTitle = s["sessionTitle"] | "";
 }
@@ -386,14 +461,15 @@ void onJson(const uint8_t* data, size_t len) {
     online = true;
     if (gatewayIp.toString() != nvs.getString("ip")) nvs.putString("ip", gatewayIp.toString());
     banner = "";
-    state = "ready";
+    setState("ready");
     statusDetail = "";
     applySelection(m["selection"]);
     running = m["counts"]["running"] | 0;
     speakReplies = m["prefs"]["speak"] | true;
     Serial.println("welcome");
   } else if (type == "state") {
-    state = m["state"] | "ready";
+    setState(m["state"] | "ready");
+    if (state == "processing") activity = Activity::Thinking;
     statusDetail = m["detail"] | "";
     Serial.printf("state %s %s\n", state.c_str(), statusDetail.c_str());
   } else if (type == "transcript") {
@@ -408,6 +484,7 @@ void onJson(const uint8_t* data, size_t len) {
     applySelection(m["selection"]);
   } else if (type == "progress") {
     statusDetail = m["text"] | "";
+    activity = activityOf(statusDetail);
   } else if (type == "counts") {
     running = m["counts"]["running"] | 0;
   } else if (type == "list") {
@@ -417,8 +494,13 @@ void onJson(const uint8_t* data, size_t len) {
       scrollPx = 0;
     }
   } else if (type == "task") {
-    screen = Screen::Home;
+    go(Screen::Text);
     setBody(String(m["task"]["title"] | "") + "\n\n" + (m["task"]["text"] | ""));
+  } else if (type == "show") {
+    go(Screen::Text);
+    setBody(m["text"] | "");
+  } else if (type == "hide") {
+    go(Screen::Home);
   } else if (type == "notification") {
     JsonDocument r;
     r["type"] = "notification.ack";
@@ -431,7 +513,7 @@ void onJson(const uint8_t* data, size_t len) {
     JsonObjectConst a = m["approval"];
     approvals.push_back({a["id"] | "", a["agent"] | "", a["project"] | "", a["title"] | "", a["detail"] | "", a["nonce"] | "", a["truncated"] | true});
     if (recording) stopRecording();
-    stopSpeaking(true);
+    stopSpeaking(false);
     if (approvals.size() == 1) showNextApproval();
     Serial.println("approval shown");
   } else if (type == "approval.closed") {
@@ -443,10 +525,11 @@ void onJson(const uint8_t* data, size_t len) {
     }
     Serial.printf("approval %s\n", m["result"] | "");
   } else if (type == "tts.start") {
-    if (!tts || recording || !approvals.empty() || (m["bytes"] | 0u) > TTS_CAPACITY) { sendType("speech.stop"); return; }
+    if (!tts || recording || (m["bytes"] | 0u) > TTS_CAPACITY) { sendType("speech.stop"); return; }
     stopSpeaking(false);
     ttsStream = m["stream"] | 0u;
-    ttsLen = ttsPos = 0;
+    ttsLen = ttsPos = playedFrom = 0;
+    playedAt = 0;
     ttsEnded = false;
     ttsActive = M5.Speaker.begin();
   } else if (type == "tts.end") {
@@ -493,7 +576,7 @@ void openMenu() {
   screen = Screen::List;
   listWhat = "Menu";
   scrollPx = 0;
-  items = {{"agents", "Agents", "", false}, {"projects", "Projects", "", false}, {"sessions", "Sessions", "", false}, {"tasks", "Recent tasks", "", false},
+  items = {{"read", "Read last reply", "", false}, {"projects", "Projects", "", false}, {"agents", "Agents", "", false}, {"sessions", "Sessions", "", false}, {"tasks", "Recent tasks", "", false},
            {"new", "New session", "", false}, {"speak", speakReplies ? "Spoken replies: on" : "Spoken replies: off", "", false}};
   dirty = true;
 }
@@ -504,7 +587,8 @@ void chooseItem(size_t index) {
   JsonDocument m;
   if (listWhat == "Menu") {
     if (id == "speak") { speakReplies = !speakReplies; m["type"] = "prefs"; m["speak"] = speakReplies; send(m); openMenu(); return; }
-    if (id == "new") { m["type"] = "select"; m["newSession"] = true; send(m); screen = Screen::Home; setBody(""); statusDetail = "New session"; return; }
+    if (id == "new") { m["type"] = "select"; m["newSession"] = true; send(m); go(Screen::Home); return; }
+    if (id == "read") { go(Screen::Text); setBody(body.length() ? body : String("Nothing yet")); return; }
     listWhat = id;
     items.clear();
     scrollPx = 0;
@@ -515,8 +599,7 @@ void chooseItem(size_t index) {
     m["type"] = "select";
     m[listWhat == "agents" ? "agentId" : listWhat == "projects" ? "projectId" : "sessionId"] = id;
     send(m);
-    screen = Screen::Home;
-    scrollPx = 0;
+    go(Screen::Home);
   }
   dirty = true;
 }
@@ -542,31 +625,47 @@ void stopEverything() {
 // Taps on anything except an approval. Also reachable over USB, which is why approvals are not handled here.
 void tap(int x, int y) {
   if (screen == Screen::List) {
-    if (y < BAR_H) { if (listWhat == "Menu") { screen = Screen::Home; scrollPx = 0; dirty = true; } else openMenu(); }
+    if (y < BAR_H) { if (listWhat == "Menu") go(Screen::Home); else openMenu(); }
     else chooseItem((y - BAR_H + scrollPx) / 44);
-  } else if (y >= FOOT_Y - 6) {
-    if (x < 82) { if (online) openMenu(); }
-    else if (x > 238) stopEverything();
-  }
+  } else if (screen == Screen::Text) {
+    if (y < BAR_H) go(Screen::Home);
+  } else if (ttsActive) stopSpeaking(true);
+}
+
+// On the robot: sideways changes project, up opens the text of the last reply, down opens the menu.
+void swipe(int dx, int dy) {
+  if (screen != Screen::Home || !online) return;
+  if (abs(dx) > abs(dy)) { JsonDocument m; m["type"] = "select"; m["step"] = dx < 0 ? 1 : -1; send(m); }
+  else if (dy > 0) openMenu();
+  else { go(Screen::Text); setBody(body.length() ? body : String("Nothing yet")); }
 }
 
 void handleTouch() {
-  static bool talking = false, guarded = false, moved = false;
-  static uint32_t approvalSeen = 0;
+  static bool talking = false, guarded = false, moved = false, held = false, armed = false;
+  static uint32_t approvalSeen = 0, pressedAt = 0;
   auto t = M5.Touch.getDetail();
   if (t.wasPressed()) {
-    lastTouch = millis();
+    lastTouch = pressedAt = millis();
     dragFrom = scrollPx;
-    moved = false;
+    moved = held = false;
     approvalSeen = shownAt;
     // A finger already on its way down when an approval appears must not decide it.
     guarded = !approvals.empty() && millis() - shownAt < 700;
-    bool onTalk = (screen == Screen::Home && t.y >= FOOT_Y - 6 && t.y < 240 && t.x >= 82 && t.x <= 238) || (t.y >= 240 && t.x > 107 && t.x < 213);
-    if (onTalk && approvals.empty()) { screen = Screen::Home; startRecording(); talking = recording; }
+    armed = approvals.empty() && ((screen == Screen::Home && t.y < 240) || (t.y >= 240 && t.x > 107 && t.x < 213));
   }
-  if (t.isPressed() && !talking && t.base_y < 240) {
-    if (abs(t.distanceY()) > 8) moved = true;
-    if (moved) {
+  if (t.isPressed() && !talking) {
+    if (abs(t.distanceX()) > 14 || abs(t.distanceY()) > 14) moved = true;
+    // Holding anywhere on the robot talks to it. The short wait tells a hold from a tap or a swipe.
+    if (armed && !moved && !held && millis() - pressedAt > 160) {
+      held = true;
+      if (approvals.empty()) {
+        if (screen != Screen::Home) go(Screen::Home);
+        startRecording();
+        talking = recording;
+        if (talking) { M5.Power.setVibration(90); delay(25); M5.Power.setVibration(0); }
+      }
+    }
+    if (moved && t.base_y < 240 && (screen != Screen::Home || !approvals.empty())) {
       int next = constrain(dragFrom - t.distanceY(), 0, maxScroll());
       if (next != scrollPx) { scrollPx = next; dirty = true; }
     }
@@ -574,15 +673,19 @@ void handleTouch() {
   if (t.wasReleased()) {
     lastTouch = millis();
     if (talking) { talking = false; stopRecording(); return; }
-    if (moved || guarded) return;
+    if (guarded || held) return;
     if (!approvals.empty()) {
-      if (approvalSeen != shownAt || t.y < FOOT_Y || t.y >= 240) return;
+      if (moved || approvalSeen != shownAt || t.y < FOOT_Y || t.y >= 240) return;
       if (t.x < 156) decide(false);
       else if (t.x > 164 && approvalRead && !approvals.front().truncated) decide(true);
       return;
     }
+    if (moved) {
+      if (t.base_y < 240 && max(abs(t.distanceX()), abs(t.distanceY())) > 45) swipe(t.distanceX(), t.distanceY());
+      return;
+    }
     if (t.y >= 240) {
-      if (t.x < 107) { if (screen == Screen::List) { screen = Screen::Home; scrollPx = 0; dirty = true; } else if (online) openMenu(); }
+      if (t.x < 107) { if (screen != Screen::Home) go(Screen::Home); else if (online) openMenu(); }
       else if (t.x > 213) stopEverything();
       return;
     }
@@ -621,8 +724,9 @@ void onCommand(const String& line) {
     Serial.flush();
     ESP.restart();
   } else if (cmd == "status") {
-    Serial.printf("fw=%s wifi=%d rssi=%d online=%d paired=%d heap=%u psram=%u stack=%u battery=%d charging=%d state=%s approvals=%u uptime=%lu\n", FW_VERSION, WiFi.status() == WL_CONNECTED, WiFi.RSSI(), online,
-                  deviceId.length() > 0, ESP.getFreeHeap(), ESP.getFreePsram(), uxTaskGetStackHighWaterMark(nullptr), M5.Power.getBatteryLevel(), (int)M5.Power.isCharging(), state.c_str(), approvals.size(), millis() / 1000);
+    Serial.printf("fw=%s wifi=%d rssi=%d online=%d paired=%d heap=%u psram=%u stack=%u battery=%d charging=%d state=%s mood=%d running=%d frame=%u+%u/%ums approvals=%u uptime=%lu\n", FW_VERSION, WiFi.status() == WL_CONNECTED, WiFi.RSSI(), online,
+                  deviceId.length() > 0, ESP.getFreeHeap(), ESP.getFreePsram(), uxTaskGetStackHighWaterMark(nullptr), M5.Power.getBatteryLevel(), (int)M5.Power.isCharging(), state.c_str(), (int)mood(), running, drawMs, frameMs - drawMs, frameWorst, approvals.size(), millis() / 1000);
+    frameWorst = 0;
   } else if (cmd == "shot") {
     draw();
     screenshot();
@@ -634,6 +738,8 @@ void onCommand(const String& line) {
   } else if (cmd == "tap") {
     if (approvals.empty()) tap(m["x"] | 0, m["y"] | 0);
     else Serial.println("refused: only a finger can answer an approval");
+  } else if (cmd == "swipe" && approvals.empty()) {
+    swipe(m["dx"] | 0, m["dy"] | 0);
   }
 }
 
@@ -690,16 +796,25 @@ void loop() {
       wsStarted = true;
     }
   }
-  if (wsStarted && (up || online) && provisioned()) ws.loop();
+  // Each call reads one message. Speech must keep arriving faster than it plays while frames are drawn.
+  if (wsStarted && (up || online) && provisioned()) for (int i = ttsActive && !ttsEnded ? 4 : 1; i > 0; i--) ws.loop();
   pumpMic();
   pumpSpeaker();
 
-  static uint32_t tick = 0;
-  if (millis() - tick > 30000) { tick = millis(); dirty = true; }
+  const bool awake = millis() - lastTouch < 60000 || recording || ttsActive || running || !approvals.empty();
   static int brightness = -1;
-  bool awake = millis() - lastTouch < 60000 || recording || ttsActive || running || !approvals.empty();
   int want = awake ? 150 : 25;
   if (want != brightness) { brightness = want; M5.Display.setBrightness(want); }
-  if (dirty) draw();
+
+  static uint32_t frame = 0;
+  // Recording comes first: a long frame could lose sound.
+  const uint32_t every = recording ? 120 : !awake ? 400 : ttsActive ? 50 : 66;
+  const bool robot = screen == Screen::Home && approvals.empty();
+  if (robot ? millis() - frame >= every : dirty) {
+    frame = millis();
+    draw();
+    frameMs = millis() - frame;
+    if (frameMs > frameWorst) frameWorst = frameMs;
+  }
   if (!recording) delay(4);
 }

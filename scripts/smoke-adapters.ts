@@ -16,7 +16,7 @@ await Promise.all([...run, ...probeOnly].map(async (a) => {
   let session: string | null = null;
   const turn = async (prompt: string) => {
     const asked: string[] = [];
-    const r = await a.run({ taskId: "smoke", prompt, cwd, nativeSessionId: session, history: [], signal: AbortSignal.timeout(80_000) }, {
+    const r = await a.run({ taskId: "smoke", prompt, cwd, nativeSessionId: session, history: [], signal: AbortSignal.timeout(80_000), auto: process.env["SMOKE_AUTO"] === "1" }, {
       onSession: (s) => { session = s; }, onText: () => {}, onProgress: () => {},
       requestApproval: async (q) => { asked.push(`${q.title}: ${q.detail}`); return false; },
     });

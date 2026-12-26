@@ -64,7 +64,7 @@ export const DeviceMessage = z.discriminatedUnion("type", [
   z.object({ type: z.literal("audio.cancel"), stream }),
   z.object({ type: z.literal("speech.stop") }),
   z.object({ type: z.literal("text"), text: z.string().min(1).max(4000) }),
-  z.object({ type: z.literal("select"), agentId: id.nullish(), projectId: id.nullish(), sessionId: id.nullish(), newSession: z.boolean().optional() }),
+  z.object({ type: z.literal("select"), agentId: id.nullish(), projectId: id.nullish(), sessionId: id.nullish(), newSession: z.boolean().optional(), step: z.union([z.literal(1), z.literal(-1)]).optional() }),
   z.object({ type: z.literal("list"), what: ListKind }),
   z.object({ type: z.literal("task.get"), id }),
   z.object({ type: z.literal("task.cancel"), id }),
@@ -105,6 +105,9 @@ export type GatewayMessage =
   | { type: "state"; state: DeviceState; detail?: string; taskId?: string }
   | { type: "transcript"; text: string }
   | { type: "reply"; text: string; taskId?: string; final: boolean }
+  /** Opens the text screen, which otherwise stays out of the way, or closes it. */
+  | { type: "show"; text: string }
+  | { type: "hide" }
   | { type: "selection"; selection: Selection }
   | { type: "list"; what: z.infer<typeof ListKind>; items: ListItem[] }
   | { type: "task"; task: TaskView }

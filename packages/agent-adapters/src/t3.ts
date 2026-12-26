@@ -46,7 +46,14 @@ export class T3Adapter implements AgentAdapter {
       before = (await this.#show(threadId)).thread.runCount;
       await this.#json(["thread", "send", threadId, "-"], req.prompt);
     } else {
-      const started = await this.#json(["thread", "start", req.cwd, "-", "--title", req.prompt.slice(0, 60)], `${req.prompt}\n\n(${VOICE_INSTRUCTIONS})`);
+      const start = (model: string[]) => this.#json(["thread", "start", req.cwd, "-", "--title", req.prompt.slice(0, 60), ...model], `${req.prompt}\n\n(${VOICE_INSTRUCTIONS})`);
+      const started = await start([]).catch(async (e: Error) => {
+        if (!/no default model/.test(e.message)) throw e;
+        // Then use what its owner last chose in this project.
+        const [last] = await this.#json(["thread", "list", "--project", req.cwd]) as { providerInstanceId: string; model: string }[];
+        if (!last) throw new Error("This project has no default model in T3 Code. Choose one there first.");
+        return start(["--provider", last.providerInstanceId, "--model", last.model]);
+      });
       threadId = String(started.threadId ?? started.thread?.threadId ?? "");
       if (!threadId) throw new Error("T3 Code did not return a thread id");
     }
