@@ -6,16 +6,22 @@ Last updated 2026-12-25.
 
 | Phase | State |
 | --- | --- |
-| 1. Discovery | Done, except the Core2 itself: it has not been connected to the gateway Mac, so its board revision is unverified |
-| 2. Gateway and protocol | Protocol package written; gateway not started |
-| 3. Speech | whisper.cpp and two models (`base.en`, `small.en-q5_1`) installed on the gateway Mac; nothing transcribed yet |
-| 4. Agent adapters | Written; see below for what was tested |
-| 5. Sessions and background tasks | Not started |
-| 6. Firmware | Build setup compiles for `m5stack-core2`; `main.cpp` is a stub with no features |
-| 7. Dashboard | Not started |
-| 8. Cloudflare | Not started; no tunnel, DNS record, or Access policy was created |
-| 9. Hardening | Tool approval policy only |
-| 10–12. End-to-end tests, services, deployment | Not started |
+| 1. Discovery | Done. The connected board is an ESP32-D0WDQ6-V3 (rev 3.1) with 16 MB flash; its factory image was backed up to `local/` |
+| 2. Gateway and protocol | Working: TLS WebSocket, pairing, signed reconnect, tasks, approvals |
+| 3. Speech | Working: whisper.cpp `small.en-q5_1` in, macOS `say` out |
+| 4. Agent adapters | Claude Code and Codex are used by the gateway; the others are written but not connected to it |
+| 5. Sessions and background tasks | Working for Claude Code and Codex. Following T3 threads after a restart is not built |
+| 6. Firmware | Working on the Core2: push to talk, spoken replies, menu, approvals, USB setup. OTA is not built |
+| 7. Dashboard | Not started; `npm run pocket` covers setup and revoking |
+| 8. Cloudflare | Not started; the pocket works only on the gateway's own network |
+| 9. Hardening | Tool approval policy, pinned TLS, signed approvals. Flash encryption is off, so someone holding the device can read its Wi-Fi password and key |
+| 10-12. End-to-end tests, services, deployment | launchd service works; the rest is not started |
+
+## Tested on the Core2
+
+Passed on 2026-12-25: pairing over Wi-Fi, a typed request, a spoken request through the device microphone, receiving and finishing playback of a spoken reply, Claude Code, Codex, opening the menu and agent list, showing an approval, cancelling it, and reconnecting after a gateway restart.
+
+Not tested: a real finger on the screen (talk button, scrolling, Approve and Deny), how the speaker sounds, battery life, and weak Wi-Fi. Menu taps were sent over USB, which cannot answer approvals by design. Approve and deny passed only with a simulated device.
 
 ## Adapters
 
@@ -41,11 +47,15 @@ Approving an action, cancelling a turn, and listing earlier sessions are impleme
 - The Core2 microphone and speaker share an I2S port: end one before starting the other.
 - npm installs need `--omit=optional` to skip the SDK's bundled Claude binary.
 
-## Design for the remaining work
+- lwIP's own `.local` lookup failed on the first network tried, so the firmware uses ESPmDNS and falls back to the last address that worked.
+- A guest Wi-Fi network blocks the pocket from the gateway; both must be on the same LAN.
+- Uploading at 921600 baud failed on this board's CH9102; 1500000 works.
 
-These are decisions, not finished code.
+## Design
 
-- **Gateway:** one Node process with `node:sqlite` and two listeners, both on loopback. The tunnel reaches only the device port. The dashboard port needs an admin token and checks the Host header.
+Dashboard, tunnel, OTA, T3 following, model routing, and workspaces below are decisions, not finished code.
+
+- **Gateway:** one Node process with `node:sqlite` and two listeners. The device port is on loopback unless `init --lan` opens it to the local network, always with TLS and a paired key. The tunnel will reach only the device port. The dashboard port needs an admin token and checks the Host header.
 - **Pairing:** the device makes a P-256 key pair and sends its public key with an 8-digit, single-use code that expires in 5 minutes. Afterwards it signs a fresh nonce on each connection. The gateway stores only public keys, so each device can be revoked alone.
 - **Approvals:** the device signs the approval id, a one-time nonce, and the decision. If the action was too long to send in full (`truncated`), only the dashboard can approve it. Unanswered approvals expire as denied.
 - **Tasks:** a task never depends on the device connection. After a gateway restart, T3 threads are followed again; Claude Code and Codex turns are marked interrupted and never rerun automatically.
@@ -56,8 +66,7 @@ These are decisions, not finished code.
 
 ## Next steps
 
-1. Write the gateway: storage, pairing, tasks, router, speech, and the device WebSocket.
-2. Write a simulated device and test the whole protocol against the gateway.
-3. Write the firmware. Back up the factory image before the first flash: `esptool read_flash 0 0x1000000 core2-backup.bin`.
-4. Write the dashboard, then the launchd services.
-5. Create a dedicated tunnel. The DNS record and Access policy are added in the Cloudflare dashboard.
+1. Test touch, sound, and approvals by hand on the device.
+2. Write the dashboard. Until then an action too long for the device can only be denied.
+3. Create a dedicated tunnel for use away from home. The DNS record and Access policy are added in the Cloudflare dashboard.
+4. OTA updates.

@@ -12,7 +12,9 @@
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "node --test \"tests/unit/*.test.ts\"",
+    "test": "node --test \"tests/unit/*.test.ts\" \"tests/integration/*.test.ts\"",
+    "gateway": "node apps/gateway/src/main.ts",
+    "pocket": "node scripts/pocket.ts",
     "smoke": "node scripts/smoke-adapters.ts",
     "verify": "npm run typecheck && npm test"
   },
